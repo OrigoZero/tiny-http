@@ -22,7 +22,8 @@ struct Sharing {
     // number of total worker threads running
     active_tasks: AtomicUsize,
 
-    // number of idle worker threads
+    // number of idle worker threads, those a queued task has been handed to but
+    // that have not woken yet included; only changed with `todo` locked
     waiting_tasks: AtomicUsize,
 }
 
@@ -66,10 +67,14 @@ impl TaskPool {
 
     /// Executes a function in a thread.
     /// If no thread is available, spawns a new one.
+    ///
+    /// A task may run for as long as its connection stays open, so each task in
+    /// the queue needs an idle thread of its own: one that waited for a running
+    /// task to end would leave its connection unread until then.
     pub fn spawn(&self, code: Box<dyn FnMut() + Send>) {
         let mut queue = self.sharing.todo.lock().unwrap();
 
-        if self.sharing.waiting_tasks.load(Ordering::Acquire) == 0 {
+        if self.sharing.waiting_tasks.load(Ordering::Acquire) <= queue.len() {
             self.add_thread(Some(code));
         } else {
             queue.push_back(code);
@@ -133,5 +138,45 @@ impl Drop for TaskPool {
             .active_tasks
             .store(999_999_999, Ordering::Release);
         self.sharing.condvar.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TaskPool;
+    use std::sync::{mpsc, Arc, Barrier};
+    use std::thread;
+    use std::time::Duration;
+
+    /// Tasks handed over together all run at once, though the threads the
+    /// first ones woke have not taken them yet: no task waits for another to
+    /// end, as a connection opened beside a keep-alive one must not.
+    #[test]
+    fn tasks_handed_over_together_all_run_at_once() {
+        const TASKS: usize = 5;
+        for round in 0..200 {
+            let pool = TaskPool::new();
+            // The pool's first threads come to wait for work.
+            thread::sleep(Duration::from_millis(2));
+            let all_running = Arc::new(Barrier::new(TASKS));
+            let (done, finished) = mpsc::channel();
+            for _ in 0..TASKS {
+                let all_running = Arc::clone(&all_running);
+                let done = done.clone();
+                pool.spawn(Box::new(move || {
+                    all_running.wait();
+                    let _ = done.send(());
+                }));
+            }
+            for ended in 0..TASKS {
+                assert!(
+                    finished.recv_timeout(Duration::from_secs(20)).is_ok(),
+                    "round {}: {} of {} tasks ran together",
+                    round,
+                    ended,
+                    TASKS
+                );
+            }
+        }
     }
 }
